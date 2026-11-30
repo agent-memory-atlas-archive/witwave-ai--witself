@@ -5,6 +5,52 @@
 // are refused as "duplicate start: a subtest of <Top> (event n)". A fuzz
 // result reported under a different spelling is refused as
 // "result without start: a subtest of <Top> (event n)". Names are used as emitted.
+// TestMain and init must leave stdout to the test names during listing. The
+// runner shows the output and refuses to run tests if listing fails or prints
+// malformed names. Failed test output uses test2json's replacement characters
+// for invalid UTF-8. Panic, timeout and race observations come from output and
+// exit status, which tests can deliberately reproduce.
+// The -exec runner keeps the worker in the inherited process group and
+// session. A terminal signal to the foreground group therefore reaches the
+// worker both from the terminal and again from the runner's direct relay.
+// The runner makes the same guarantees about test descendants as plain go test.
+//
+// The runner routes using go.mod on disk and refuses -modfile in the process's
+// own GOFLAGS. Alternate module files set through the Go configuration file or
+// the cmd/go command line are invisible to the runner. The gate's ledger check
+// catches an alternate module that bypasses the runner.
+//
+// With no -converter path supplied, preparing test2json in a cold build
+// cache costs time from the run's deadline. If fallback resolution ends at the
+// deadline, processes started by the Go tool may continue until they exit.
+// The gate supplies -converter and skips fallback resolution.
+//
+// An exact coverage line printed by a test before the real report supplies
+// the value checked against the profile. A mismatch fails the run.
+// The runner ignores other text after "coverage: " when reading coverage,
+// and cmd/go displays it.
+//
+// The signal cutoff is when notification stops and restores inherited
+// dispositions, so an inherited ignore is honored as in plain go test.
+//
+// The stock converter splits a record at a literal 0x16 byte, which is its
+// marker. The byte is absent from rendered text. JSON bypasses the renderer.
+//
+// The converter attributes raw prints to whichever test it last saw. In a
+// failed parallel run, a failing test's raw line that looks like a log or
+// continuation can be hidden, and a passed test's TB.Output line can be shown.
+// In a run that no signal interrupted, a failed test's name and its own
+// failure message are always shown.
+//
+// A run interrupted by a signal ends with status 1 inside the delay and leaves
+// no process and no scratch directory. Output the worker had already produced
+// is shown as far as the shutdown allows: a converter that outlives the end of
+// its input, or a replay longer than the cutoff at three quarters of the delay,
+// can end the run before a captured failure is shown.
+//
+// Without -converter, a resolver that ignores its stop signal is killed half a
+// delay after the resolution deadline, and a holder of the resolver's error
+// stream can make a timely answer be refused.
 package main
 
 import (
@@ -211,5 +257,9 @@ func runCLI(args []string, stderr io.Writer, readFile func(string) ([]byte, erro
 }
 
 func main() {
-	os.Exit(runCLI(os.Args[1:], os.Stderr, os.ReadFile))
+	args := os.Args[1:]
+	if len(args) != 0 && args[0] == "compare" {
+		os.Exit(runCLI(args, os.Stderr, os.ReadFile))
+	}
+	os.Exit(runExec(args))
 }
