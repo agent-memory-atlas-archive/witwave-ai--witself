@@ -132,12 +132,24 @@ func syncDReadParent(t *testing.T) {
 	}
 	runGroup("Context", syncDReadContextNames, syncDReadContextLeaves)
 	runGroup("Prefix", syncDReadPrefixNames, syncDReadPrefixLeaves)
+	runGroup("Ordinary", syncDReadOrdinaryNames, syncDReadOrdinaryLeaves)
+	runGroup("OrdinaryHistory", syncDReadOrdinaryHistoryNames, syncDReadOrdinaryHistoryLeaves)
+	runGroup("OrdinaryPhase", syncDReadOrdinaryPhaseNames, syncDReadOrdinaryPhaseLeaves)
+	syncDReadOrdinaryLockLeaves(t, db, leaf)
+	syncDReadOrdinaryCommitLeaves(t, db, leaf)
+	syncDReadOrdinaryBytesLeaves(t, db, leaf)
+	runGroup("Verifier", syncDReadVerifierNames, syncDReadVerifierLeaves)
+	runGroup("VerifierLocks", syncDReadVerifierLockNames, syncDReadVerifierLockLeaves)
 	var got []string
 	for path := range visited {
 		got = append(got, path)
 	}
 	slices.Sort(got)
-	want := strings.Fields(syncDReadFoundationPaths + syncDReadPrefixPathsForReadParent)
+	want := strings.Fields(syncDReadFoundationPaths + syncDReadPrefixPathsForReadParent +
+		syncDReadOrdinaryPathsForReadParent + syncDReadOrdinaryLockPaths +
+		syncDReadOrdinaryHistoryPaths + syncDReadOrdinaryPhasePaths +
+		syncDReadOrdinaryCommitPaths + syncDReadOrdinaryBytesPaths +
+		syncDReadVerifierPaths)
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "sync_d_context leaf census mismatch")
 }
@@ -178,6 +190,11 @@ TestSyncDAdmissionSQL/Read/Prefix/ReadLastSigningKeyTypeDigits
 TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleBadGrammar
 TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleTypeDigits
 TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleTrailingNewline
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleAtBound
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleAboveBound
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastOrdinalAtBound
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastOrdinalAboveBound
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleBeyondBigint
 TestSyncDAdmissionSQL/Read/Prefix/ReadLastRestoreMarkerBadHex
 TestSyncDAdmissionSQL/Read/Prefix/ReadLastRestoreMarkerTypeDigits
 TestSyncDAdmissionSQL/Read/Prefix/ReadLastRestoreMarkerUppercase

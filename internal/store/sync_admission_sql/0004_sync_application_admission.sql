@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine, the prefix helper and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup and the completion trigger.
 -- +goose Up
 -- +goose StatementBegin
 DO $install$
@@ -610,7 +610,12 @@ DECLARE
     member_digest text;
     branch_byte text;
     closed boolean;
-    mutable_keys text[] := ARRAY['phase', 'observed', 'history', 'staged', 'reservation'];
+    -- A68: `read_last` (written by sync_d_read in piece 3) and `read_miss`
+    -- (written by sync_d_read in piece 4's reuse branch) are in the mutable
+    -- keys list so a binding that has read can still end: the completion
+    -- trigger's identity guard compares the capsule with its initial form
+    -- stripped of these keys, and a changed immutable key is still refused.
+    mutable_keys text[] := ARRAY['phase', 'observed', 'history', 'staged', 'reservation', 'read_last', 'read_miss'];
 BEGIN
     initial_capsule := NEW.manifest_version::jsonb;
     SELECT b.manifest_version::jsonb INTO c FROM @app@.sync_writer_capabilities AS b
@@ -910,6 +915,14 @@ BEGIN
            OR (c#>>'{read_last,ordinal}') COLLATE pg_catalog."C" !~ '^[1-9][0-9]{0,18}$' THEN
             RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
         END IF;
+        -- A71: the numbers are bounded at what sync_d_read can write, as in
+        -- sync_d_verifier's guard: the lifecycle epoch at 9007199254740991
+        -- (sync_migrations/0001_sync_schema.sql:85), the ordinal at the bigint
+        -- maximum of through_ordinal (:199). The grammar admits only digits.
+        IF (c#>>'{read_last,issuer_lifecycle_epoch}')::numeric > 9007199254740991
+           OR (c#>>'{read_last,ordinal}')::numeric > 9223372036854775807 THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
     END IF;
     bound_stream := NULL;
     IF (c->'read_last') IS NOT NULL THEN
@@ -968,6 +981,355 @@ EXCEPTION WHEN data_exception THEN
     RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
 END
 $body$;
+$ddl$,
+$ddl$
+CREATE FUNCTION @app@.sync_d_read(account text, op bytea, physical_tx bigint,
+                                  backend_pid integer, conflict bytea)
+RETURNS TABLE(found boolean, op_key text, op_input bytea, body bytea,
+              signature bytea, history jsonb, ordinal bigint, settled_at timestamptz,
+              retain_until timestamptz, prefix_members bytea, prefix_commitment bytea,
+              receipt_status text, receipt_reason text, result_commitment bytea,
+              causal_result bytea)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb;
+    op_row @app@.sync_operations%ROWTYPE;
+    rec @app@.sync_receipts%ROWTYPE;
+    outbox @app@.sync_publication_outbox%ROWTYPE;
+    branch text;
+    branch_byte text;
+    member_digest text;
+    expect_prefix bytea;
+    descriptor bytea;
+    computed_prefix bytea;
+    storedbody bytea;
+    storedsig bytea;
+    storedcompkey text;
+    count_outbox bigint;
+BEGIN
+    c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+    IF c->>'mode' IS DISTINCT FROM 'inbound' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    -- A70: `sync_d_read` is an entry of phase `initial` only, as the
+    -- contract's "Closed phase transitions" names (every read entry's
+    -- phases are enumerated and the read of stored evidence is `initial`
+    -- only). The check stands directly after the mode check, before any
+    -- row is read or locked. NULL-safe via IS DISTINCT FROM: the
+    -- capsule's phase is a non-null string on every well-formed
+    -- admission (sync_d_binding_end_fn's identity guard requires it);
+    -- the matching D0001 is the one sync_d_context on main returns for a
+    -- later phase.
+    IF c->>'phase' IS DISTINCT FROM 'initial' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    -- A65: piece 3 installs only the ordinary branch; a call with a non-NULL
+    -- conflict is refused with D0001 in one statement. Piece 4 replaces this
+    -- line with the reuse branch (reuse-row lookup, conflict-equal guard,
+    -- miss-recording UPDATE and reuse-row shape check).
+    IF conflict IS NOT NULL THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    SELECT o.* INTO op_row FROM @app@.sync_operations AS o
+     WHERE o.account_id = account AND o.operation_id = op FOR SHARE;
+    -- A67: receipt_ref is nullable (sync_migrations/0001_sync_schema.sql:40,47);
+    -- `<>` would return NULL for a NULL receipt_ref and IF treats NULL as
+    -- false. IS DISTINCT FROM makes the guard NULL-safe so a terminal row
+    -- with a NULL receipt_ref is caught by this statement.
+    IF NOT FOUND OR op_row.admission_state <> 'terminal'
+       OR op_row.receipt_ref IS DISTINCT FROM op THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    SELECT e.* INTO rec FROM @app@.sync_receipts AS e
+     WHERE e.account_id = account AND e.operation_id = op FOR SHARE;
+    IF NOT FOUND
+       OR rec.comparison_key_id IS DISTINCT FROM op_row.comparison_key_id
+       OR rec.input_commitment IS DISTINCT FROM op_row.input_commitment
+       OR rec.original_lifecycle_epoch IS DISTINCT FROM op_row.original_lifecycle_epoch
+       OR rec.original_restore_marker IS DISTINCT FROM op_row.original_restore_marker
+       OR rec.original_capture_epoch IS DISTINCT FROM op_row.original_capture_epoch
+       OR rec.original_installation IS DISTINCT FROM op_row.original_installation
+       OR rec.original_replica IS DISTINCT FROM op_row.original_replica
+       OR rec.original_write_lineage IS DISTINCT FROM op_row.original_write_lineage
+       OR rec.original_sequence IS DISTINCT FROM op_row.original_sequence
+       OR pg_catalog.octet_length(rec.canonical_body) = 0
+       OR pg_catalog.octet_length(rec.signed_bytes) <> 64 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    branch := 'ordinary';
+    branch_byte := '00';
+    member_digest := pg_catalog.encode(rec.input_commitment, 'hex');
+    storedbody := rec.canonical_body;
+    storedsig := rec.signed_bytes;
+    storedcompkey := rec.comparison_key_id;
+    -- A54: the historical-verifier pin L3h is taken here, before the outbox is
+    -- read. The second-session FOR UPDATE NOWAIT test (ReadLocks/VerifierHistory)
+    -- proves the row is held for share while the reader's transaction is open
+    -- and released after it ends.
+    PERFORM FROM @app@.sync_verifier_history AS v
+     WHERE v.account_id = account AND v.issuer_id = rec.issuer_id
+       AND v.authority_stream = rec.authority_stream
+       AND v.signing_key_id = rec.signing_key_id FOR SHARE;
+    SELECT pg_catalog.count(*) INTO count_outbox FROM @app@.sync_publication_outbox AS p
+     WHERE p.account_id = account AND p.operation_id = op
+       AND p.issuer_stream = rec.authority_stream
+       AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
+       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex');
+    IF count_outbox <> 1 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    SELECT p.* INTO outbox FROM @app@.sync_publication_outbox AS p
+     WHERE p.account_id = account AND p.operation_id = op
+       AND p.issuer_stream = rec.authority_stream
+       AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
+       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex');
+    IF outbox.through_ordinal < 1 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    -- A66: record `read_last` as soon as the routine has the receipt, the
+    -- pinned verifier row and the one outbox member — before the chain walk
+    -- and the descriptor/commitment comparison. A refusal later in this
+    -- statement aborts it (RAISE EXCEPTION rolls back the server-side
+    -- statement); what undoes this UPDATE is the caller's rollback — of its
+    -- transaction or to a prior SAVEPOINT, which the `RefusedLeavesNoReadLast`
+    -- leaf uses — so the recorded locator never outlives a read that failed
+    -- from the caller's perspective. Writing read_last before the chain walk
+    -- lets a first read of a receipt on an earlier (not the open issuer's)
+    -- stream succeed: sync_d_check_prefix's own stream guard then accepts
+    -- the recorded read_last.authority_stream.
+    -- A56(3)/A61: the shape is the exact one sync_d_check_prefix's piece-2
+    -- shape guard accepts. A cast to jsonb is applied to
+    -- rec.issuer_authority_epoch because sync_receipts holds it as text
+    -- (sync_migrations/0001_sync_schema.sql:88); the guard requires
+    -- jsonb_typeof(... issuer_authority_epoch) = 'object'.
+    UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
+        (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
+            'read_last', pg_catalog.jsonb_build_object(
+                'branch', branch,
+                'issuer_id', rec.issuer_id,
+                'authority_stream', rec.authority_stream,
+                'signing_key_id', rec.signing_key_id,
+                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
+                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
+                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb,
+                'comparison_key_id', storedcompkey,
+                'ordinal', outbox.through_ordinal::text)))::text
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF outbox.through_ordinal = 1 THEN
+        expect_prefix := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex');
+    ELSE
+        expect_prefix := @app@.sync_d_check_prefix(account, op, physical_tx, backend_pid,
+                                                   rec.authority_stream, outbox.through_ordinal - 1);
+    END IF;
+    descriptor := pg_catalog.decode('01' || branch_byte, 'hex') || expect_prefix
+        || op || pg_catalog.decode(member_digest, 'hex')
+        || pg_catalog.sha256(pg_catalog.convert_to('{"body":', 'UTF8') || storedbody
+            || pg_catalog.convert_to(',"signature":"' ||
+               pg_catalog.rtrim(pg_catalog.translate(pg_catalog.encode(storedsig, 'base64'),
+                   E'+/\n', '-_'), '=') || '"}', 'UTF8'));
+    computed_prefix := pg_catalog.sha256(
+        pg_catalog.convert_to('witself.sync.receipt-prefix.v1', 'UTF8') || pg_catalog.decode('00', 'hex')
+        || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(account, 'UTF8'))::bigint)
+        || pg_catalog.convert_to(account, 'UTF8')
+        || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(rec.authority_stream, 'UTF8'))::bigint)
+        || pg_catalog.convert_to(rec.authority_stream, 'UTF8')
+        || pg_catalog.int8send(outbox.through_ordinal) || descriptor);
+    IF outbox.prefix_members IS DISTINCT FROM descriptor
+       OR outbox.prefix_commitment IS DISTINCT FROM computed_prefix THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    RETURN QUERY SELECT true::boolean, storedcompkey, rec.input_commitment,
+        storedbody, storedsig,
+        pg_catalog.jsonb_build_object(
+            'issuer_id', rec.issuer_id, 'authority_stream', rec.authority_stream,
+            'signing_key_id', rec.signing_key_id,
+            'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
+            'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
+            'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb),
+        outbox.through_ordinal, rec.settled_at, rec.retain_until,
+        outbox.prefix_members, outbox.prefix_commitment,
+        rec.status, rec.reason, rec.result_commitment, rec.causal_result;
+    RETURN;
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+END
+$body$;
+$ddl$,
+$ddl$
+CREATE FUNCTION @app@.sync_d_verifier(account text, op bytea, physical_tx bigint,
+                                      backend_pid integer, usage text, expected jsonb)
+RETURNS TABLE(found boolean, public_key bytea, valid_from timestamptz, retired_at timestamptz)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb; row_v @app@.sync_verifier_history%ROWTYPE; count_v bigint;
+    expect_iss text; expect_stream text; expect_signk text;
+    expect_lifecycle bigint; expect_marker bytea;
+    bound jsonb; miss_v jsonb; last_v jsonb;
+BEGIN
+    -- A lookup of stored verifier material for the bound locator. A row found
+    -- here is stored material, never proof that a key is authentic (A2).
+    IF usage IS NULL OR usage NOT IN ('history', 'issue') THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+    -- A70: each entry has closed phases, checked after the mode check and before
+    -- any row is read or locked, with the denial SQLSTATE. The historical lookup
+    -- is an entry of `initial` only (sync_d_require refused a source binding).
+    IF usage = 'history' AND c->>'phase' IS DISTINCT FROM 'initial' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF usage = 'issue' THEN
+        IF c->>'mode' = 'source' THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        -- A70 (correcting A56(1)): the issuance lookup is an entry of `observed`
+        -- only; `initial`, `staged`, `reserved` and `done` are refused. The
+        -- settlement cut widens it to `reserved` with its own test.
+        IF c->>'phase' IS DISTINCT FROM 'observed' THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        -- A56(3): the reuse arm reads `read_miss`, so a value that is not of the
+        -- exact shape sync_d_read writes is refused with D0003, as in sync_d_context.
+        miss_v := c->'read_miss';
+        IF miss_v IS NOT NULL THEN
+            IF pg_catalog.jsonb_typeof(miss_v) IS DISTINCT FROM 'object' THEN
+                RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+            END IF;
+            IF NOT (miss_v ?& ARRAY['conflict', 'original_input', 'comparison_key_id'])
+               OR miss_v - ARRAY['conflict', 'original_input', 'comparison_key_id'] <> '{}'::jsonb
+               OR pg_catalog.jsonb_typeof(miss_v->'conflict') IS DISTINCT FROM 'string'
+               OR pg_catalog.jsonb_typeof(miss_v->'original_input') IS DISTINCT FROM 'string'
+               OR pg_catalog.jsonb_typeof(miss_v->'comparison_key_id') IS DISTINCT FROM 'string'
+               OR (miss_v->>'conflict') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+               OR (miss_v->>'original_input') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+               OR (miss_v->>'comparison_key_id') = '' THEN
+                RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+            END IF;
+        END IF;
+        IF c->>'disposition' IS NOT DISTINCT FROM 'absent' THEN
+            c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.new');
+        ELSIF c->>'disposition' IS NOT DISTINCT FROM 'terminal' AND miss_v IS NOT NULL THEN
+            c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.reuse');
+        ELSE
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+    END IF;
+    IF pg_catalog.jsonb_typeof(expected) IS DISTINCT FROM 'object'
+       OR expected - ARRAY['issuer_id', 'authority_stream', 'signing_key_id',
+           'issuer_lifecycle_epoch', 'issuer_restore_marker', 'issuer_authority_epoch'] <> '{}'::jsonb
+       OR NOT expected ?& ARRAY['issuer_id', 'authority_stream', 'signing_key_id',
+           'issuer_lifecycle_epoch', 'issuer_restore_marker', 'issuer_authority_epoch'] THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF usage = 'issue' THEN
+        IF (c->'issuer') IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        bound := c->'issuer';
+    ELSE
+        last_v := c->'read_last';
+        IF last_v IS NULL THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        -- A56(3): `read_last` must have the exact shape sync_d_read writes; the
+        -- guard is sync_d_check_prefix's, condition for condition.
+        IF pg_catalog.jsonb_typeof(last_v) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF NOT (last_v ?& ARRAY['branch', 'issuer_id', 'authority_stream', 'signing_key_id',
+                                'issuer_lifecycle_epoch', 'issuer_restore_marker',
+                                'issuer_authority_epoch', 'comparison_key_id', 'ordinal'])
+           OR last_v - ARRAY['branch', 'issuer_id', 'authority_stream', 'signing_key_id',
+                             'issuer_lifecycle_epoch', 'issuer_restore_marker',
+                             'issuer_authority_epoch', 'comparison_key_id', 'ordinal'] <> '{}'::jsonb
+           OR pg_catalog.jsonb_typeof(last_v->'branch') IS DISTINCT FROM 'string'
+           OR (last_v->>'branch') NOT IN ('ordinary', 'reuse')
+           OR pg_catalog.jsonb_typeof(last_v->'issuer_id') IS DISTINCT FROM 'string'
+           OR (last_v->>'issuer_id') = ''
+           OR pg_catalog.jsonb_typeof(last_v->'authority_stream') IS DISTINCT FROM 'string'
+           OR (last_v->>'authority_stream') = ''
+           OR pg_catalog.jsonb_typeof(last_v->'signing_key_id') IS DISTINCT FROM 'string'
+           OR (last_v->>'signing_key_id') = ''
+           OR pg_catalog.jsonb_typeof(last_v->'issuer_lifecycle_epoch') IS DISTINCT FROM 'string'
+           OR (last_v->>'issuer_lifecycle_epoch') COLLATE pg_catalog."C" !~ '^(0|[1-9][0-9]{0,18})$'
+           OR pg_catalog.jsonb_typeof(last_v->'issuer_restore_marker') IS DISTINCT FROM 'string'
+           OR (last_v->>'issuer_restore_marker') COLLATE pg_catalog."C" !~ '^[0-9a-f]{32}$'
+           OR pg_catalog.jsonb_typeof(last_v->'issuer_authority_epoch') IS DISTINCT FROM 'object'
+           OR pg_catalog.jsonb_typeof(last_v->'comparison_key_id') IS DISTINCT FROM 'string'
+           OR (last_v->>'comparison_key_id') = ''
+           OR pg_catalog.jsonb_typeof(last_v->'ordinal') IS DISTINCT FROM 'string'
+           OR (last_v->>'ordinal') COLLATE pg_catalog."C" !~ '^[1-9][0-9]{0,18}$' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        -- A71: a number is bounded at what its writer, sync_d_read, can write:
+        -- the lifecycle epoch from sync_receipts.issuer_lifecycle_epoch (CHECK
+        -- 0..9007199254740991, sync_migrations/0001_sync_schema.sql:85), the
+        -- ordinal from sync_publication_outbox.through_ordinal (bigint with
+        -- CHECK > 0, :199). The grammar above admits only digits, so on this
+        -- arm neither cast here nor the bigint cast below can fail.
+        IF (last_v->>'issuer_lifecycle_epoch')::numeric > 9007199254740991
+           OR (last_v->>'ordinal')::numeric > 9223372036854775807 THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        -- The locator keys as JSON values, so the authority epoch stays the
+        -- object sync_d_read records and returns.
+        bound := pg_catalog.jsonb_build_object(
+            'issuer_id', last_v->'issuer_id',
+            'authority_stream', last_v->'authority_stream',
+            'signing_key_id', last_v->'signing_key_id',
+            'issuer_lifecycle_epoch', last_v->'issuer_lifecycle_epoch',
+            'issuer_restore_marker', last_v->'issuer_restore_marker',
+            'issuer_authority_epoch', last_v->'issuer_authority_epoch');
+        IF bound IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+    END IF;
+    expect_iss := bound->>'issuer_id';
+    expect_stream := bound->>'authority_stream';
+    expect_signk := bound->>'signing_key_id';
+    expect_lifecycle := (bound->>'issuer_lifecycle_epoch')::bigint;
+    expect_marker := pg_catalog.decode(bound->>'issuer_restore_marker', 'hex');
+    SELECT pg_catalog.count(*) INTO count_v FROM @app@.sync_verifier_history AS v
+     WHERE v.account_id = account AND v.issuer_id = expect_iss
+       AND v.authority_stream = expect_stream AND v.signing_key_id = expect_signk;
+    IF count_v > 1 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    IF count_v = 0 THEN
+        RETURN QUERY SELECT false::boolean, NULL::bytea, NULL::timestamptz, NULL::timestamptz;
+        RETURN;
+    END IF;
+    SELECT v.* INTO row_v FROM @app@.sync_verifier_history AS v
+     WHERE v.account_id = account AND v.issuer_id = expect_iss
+       AND v.authority_stream = expect_stream
+       AND v.signing_key_id = expect_signk FOR SHARE;
+    -- A57: no row lock on sync_incarnations; its rows are immutable evidence (UPDATE, DELETE and
+    -- TRUNCATE refused at sync_migrations/0001_sync_schema.sql:294-297), so "present" stays true
+    -- for the binding and "absent" can only become "present" after this answered not found.
+    PERFORM FROM @app@.sync_incarnations AS i
+     WHERE i.account_id = account AND i.lifecycle_epoch = expect_lifecycle
+       AND i.restore_marker = expect_marker;
+    IF NOT FOUND THEN
+        RETURN QUERY SELECT false::boolean, NULL::bytea, NULL::timestamptz, NULL::timestamptz;
+        RETURN;
+    END IF;
+    IF pg_catalog.octet_length(row_v.public_key) IS DISTINCT FROM 32 THEN
+        RETURN QUERY SELECT false::boolean, NULL::bytea, NULL::timestamptz, NULL::timestamptz;
+        RETURN;
+    END IF;
+    RETURN QUERY SELECT true::boolean, row_v.public_key, row_v.valid_from, row_v.retired_at;
+    RETURN;
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+END
+$body$;
 $ddl$
     ] LOOP
         EXECUTE pg_catalog.replace(ddl, '@app@', pg_catalog.quote_ident(app));
@@ -978,6 +1340,8 @@ $ddl$
         'sync_d_open(text,bytea,text,text,text,jsonb,jsonb,jsonb)',
         'sync_d_context(text,bytea,bigint,integer,text,text)',
         'sync_d_check_prefix(text,bytea,bigint,integer,text,bigint)',
+        'sync_d_read(text,bytea,bigint,integer,bytea)',
+        'sync_d_verifier(text,bytea,bigint,integer,text,jsonb)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);
