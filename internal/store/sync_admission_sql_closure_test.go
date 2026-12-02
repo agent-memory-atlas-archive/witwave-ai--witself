@@ -192,7 +192,13 @@ func (f syncDBindingFixture) inboundClosure(name, op string) []syncDOutboxMember
 		receiptOrdinal = 2
 	}
 	if name != "InboundMissingReceipt" && !existingReceipt {
-		f.insertReceipt("ordinary receipt", op, status, reason, receiptStream, receiptOrdinal, ordinary)
+		epoch := `{"epoch":"0","scope":"account"}`
+		if name == "InboundReceiptIssuerAuthorityEpochRespelled" {
+			// A80 (N-trigger-json): the bound issuer's object with its keys in
+			// the other order; equal as JSON, not as text.
+			epoch = `{"scope":"account","epoch":"0"}`
+		}
+		f.insertReceiptEpoch("ordinary receipt", op, status, reason, receiptStream, receiptOrdinal, ordinary, epoch)
 	}
 	storageAccount := f.account
 	if name == "InboundReceiptAccount" || name == "InboundOutboxAccount" {
@@ -235,10 +241,16 @@ func (f syncDBindingFixture) inboundClosure(name, op string) []syncDOutboxMember
 				storedDigest, digest = input, input
 			}
 			if name != "ReuseMissingRefusal" {
+				// A79: the row stores the bound issuer and the reserved
+				// coordinate (fixture-stream, 2), unless the leaf changes one.
+				at := f.closureRefusalAt(name)
 				f.exec("reuse refusal fixture insert failed", `INSERT INTO sync_reuse_refusals
-					(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until)
-					VALUES ($1,decode($2,'hex'),'fixture-comparison',$3,$4,$5,'2026-04-01')`,
-					f.account, op, storedDigest, refusal.BodyBytes(), refusal.SignatureBytes())
+					(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until,
+					 issuer_id,issuer_lifecycle_epoch,issuer_restore_marker,authority_stream,issuer_authority_epoch,signing_key_id,
+					 acceptance_ordinal)
+					VALUES ($1,decode($2,'hex'),'fixture-comparison',$3,$4,$5,'2026-04-01',$6,$7,decode($8,'hex'),$9,$10,$11,$12)`,
+					f.account, op, storedDigest, refusal.BodyBytes(), refusal.SignatureBytes(),
+					at.issuer, at.lifecycle, at.marker, at.stream, at.epoch, at.key, at.ordinal)
 			}
 			if name != "ReuseMissingOutbox" {
 				members = append(members, f.outbox("reuse outbox member", op, digest, previous, ordinal, name, true, refusal.WireBytes(), f.account))
@@ -269,6 +281,15 @@ func (f syncDBindingFixture) inboundClosure(name, op string) []syncDOutboxMember
 
 func (f syncDBindingFixture) insertReceipt(site, op, status, reason, stream string, ordinal int, record syncDCodecRecord) {
 	f.t.Helper()
+	f.insertReceiptEpoch(site, op, status, reason, stream, ordinal, record, `{"epoch":"0","scope":"account"}`)
+}
+
+// insertReceiptEpoch is insertReceipt with the receipt's stored authority-epoch
+// text given (A80: the completion trigger compares it with the bound issuer's
+// as text).
+func (f syncDBindingFixture) insertReceiptEpoch(site, op, status, reason, stream string, ordinal int, record syncDCodecRecord,
+	epoch string) {
+	f.t.Helper()
 	// A second receipt of the same account and stream shares its verifier row.
 	f.exec(site+": verifier history insert failed", `INSERT INTO sync_verifier_history(account_id,issuer_id,authority_stream,signing_key_id,public_key,valid_from)
 		VALUES ($1,'fixture-issuer',$2,'fixture-key',decode(repeat('55',32),'hex'),'2026-01-01') ON CONFLICT DO NOTHING`, f.account, stream)
@@ -277,11 +298,11 @@ func (f syncDBindingFixture) insertReceipt(site, op, status, reason, stream stri
 		issuer_id,issuer_lifecycle_epoch,issuer_restore_marker,authority_stream,issuer_authority_epoch,acceptance_ordinal,
 		comparison_key_id,input_commitment,status,reason,causal_result,signing_key_id,canonical_body,signed_bytes,settled_at,retain_until)
 		SELECT account_id,operation_id,0,original_restore_marker,1,'installation','replica','lineage',9,
-		'fixture-issuer',0,original_restore_marker,$2,'{"epoch":"0","scope":"account"}',$3,
+		'fixture-issuer',0,original_restore_marker,$2,$11,$3,
 		comparison_key_id,input_commitment,$4,$5,$6,'fixture-key',$7,$8,
 		$9::timestamptz,$9::timestamptz+interval '37 days'
 		FROM sync_operations WHERE account_id=$1 AND operation_id=decode($10,'hex')`, f.account, stream, ordinal,
-		status, reason, record.causal, record.BodyBytes(), record.SignatureBytes(), syncDStoredTime, op)
+		status, reason, record.causal, record.BodyBytes(), record.SignatureBytes(), syncDStoredTime, op, epoch)
 }
 
 type syncDOutboxMember struct {
@@ -482,15 +503,15 @@ func (f syncDBindingFixture) closureIssuerOverride(name string) any {
 		"issuer_authority_epoch": `{"epoch":"0","scope":"account"}`, "signing_key_id": "fixture-key",
 	}
 	switch name {
-	case "InboundReceiptIssuerID":
+	case "InboundReceiptIssuerID", "ReuseRefusalIssuerID":
 		issuer["issuer_id"] = "fixture-other-issuer"
-	case "InboundReceiptIssuerLifecycle":
+	case "InboundReceiptIssuerLifecycle", "ReuseRefusalIssuerLifecycle":
 		issuer["issuer_lifecycle_epoch"] = "1"
-	case "InboundReceiptIssuerRestore":
+	case "InboundReceiptIssuerRestore", "ReuseRefusalIssuerRestore":
 		issuer["issuer_restore_marker"] = strings.Repeat("55", 16)
-	case "InboundReceiptIssuerAuthorityEpoch":
+	case "InboundReceiptIssuerAuthorityEpoch", "ReuseRefusalIssuerAuthorityEpoch":
 		issuer["issuer_authority_epoch"] = `{"epoch":"1","scope":"account"}`
-	case "InboundReceiptSigningKey":
+	case "InboundReceiptSigningKey", "ReuseRefusalSigningKey":
 		issuer["signing_key_id"] = "fixture-other-key"
 	case "InboundReservationStream":
 		// Keep receipt and outbox matching the reservation itself.
@@ -506,6 +527,14 @@ func (f syncDBindingFixture) closureIssuerOverride(name string) any {
 const syncDClosureAdditions = "SourceOtherTx SourceOtherPrincipal SourceOtherCapability SourceWrongAdmissionOperation SourceWrongFence SourceWrongLifecycleFence SourceWrongRestoreFence SourceWrongBundleTx SourceWrongBundleCapture SourceWrongBundleLifecycle SourceWrongBundleRestore SourceWrongCounter SourcePriorMismatch SourceWrongGroup SourceAdmissionAccount SourceBundleAccount SourceCounterAccount SourceMemberCountAccount SourceMemberLookupAccount InboundReceiptStream InboundReceiptOrdinal InboundReceiptSettledAt InboundReceiptIssuerID InboundReceiptIssuerLifecycle InboundReceiptIssuerRestore InboundReceiptIssuerAuthorityEpoch InboundReceiptSigningKey InboundReceiptComparisonKey InboundReceiptInputCommitment InboundReceiptAccount InboundOutboxAccount InboundOutboxStream InboundOutboxProofKind InboundReservationStream InboundReservationOrdinal InboundReservationPreviousPrefix ReuseWrongCommitment ReuseWrongComparisonKey ReuseEqualCommitment"
 
 var syncDClosureFailures = map[string]string{
+	// A79: the refusal row written in the binding against the binding.
+	"ReuseRefusalStream":                 "reuse refusal stored on another stream than the reservation's matched instead of returning D0003",
+	"ReuseRefusalOrdinal":                "reuse refusal stored at another ordinal than the reservation's matched instead of returning D0003",
+	"ReuseRefusalIssuerID":               "reuse refusal of another issuer identity than the bound issuer matched instead of returning D0003",
+	"ReuseRefusalIssuerLifecycle":        "reuse refusal of another issuer lifecycle epoch than the bound issuer matched instead of returning D0003",
+	"ReuseRefusalIssuerRestore":          "reuse refusal of another issuer restore marker than the bound issuer matched instead of returning D0003",
+	"ReuseRefusalIssuerAuthorityEpoch":   "reuse refusal of another issuer authority epoch than the bound issuer matched instead of returning D0003",
+	"ReuseRefusalSigningKey":             "reuse refusal under another signing key than the bound issuer's matched instead of returning D0003",
 	"SourceOtherTx":                      "another source transaction matched the binding instead of returning D0003",
 	"SourceOtherPrincipal":               "another source principal matched the binding instead of returning D0003",
 	"SourceOtherCapability":              "another source capability matched the binding instead of returning D0003",
@@ -544,4 +573,7 @@ var syncDClosureFailures = map[string]string{
 	"ReuseWrongCommitment":               "reuse refusal at another conflicting commitment matched instead of returning D0003",
 	"ReuseWrongComparisonKey":            "reuse refusal under another comparison key matched instead of returning D0003",
 	"ReuseEqualCommitment":               "reuse refusal with an equal commitment matched instead of returning D0003",
+	// A80 (N-trigger-json): the authority epoch is compared as text.
+	"ReuseRefusalIssuerAuthorityEpochRespelled":   "reuse refusal whose authority epoch is the bound issuer's object respelled matched instead of returning D0003",
+	"InboundReceiptIssuerAuthorityEpochRespelled": "ordinary receipt whose authority epoch is the bound issuer's object respelled matched instead of returning D0003",
 }
