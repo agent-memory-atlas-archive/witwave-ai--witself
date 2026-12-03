@@ -15,8 +15,22 @@ func TestStorePlanUsesEmbeddedWeights(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := len(names) - len(p.missingWeights()); got != 30 {
-			t.Errorf("listed names with measured weights = %d, want 30", got)
+		weights, err := measuredStoreWeights()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The embedded table is the one the plan used. No exact count is pinned: a renamed or
+		// removed store test leaves a stale line that the next regeneration drops.
+		weighted := len(names) - len(p.missingWeights())
+		if weighted == 0 || weighted != len(weights)-len(p.ignoredWeights()) {
+			t.Errorf("listed names with measured weights = %d, table lines = %d, of them not listed = %d",
+				weighted, len(weights), len(p.ignoredWeights()))
+		}
+		// A table that lost lines, or that has not been regenerated for a long time, still plans
+		// (plan refuses only when the unweighted names outnumber the weighted ones), but unevenly.
+		if weighted*5 < len(names)*4 {
+			t.Errorf("%d of %d store tests have a measured weight, fewer than four fifths: regenerate %s as its header says",
+				weighted, len(names), storeWeightsFile)
 		}
 	})
 
@@ -32,10 +46,11 @@ func TestStorePlanUsesEmbeddedWeights(t *testing.T) {
 			t.Fatal(err)
 		}
 		unweighted := requireStorePlan(t, names, 2, exclusiveStoreTests, pinnedStoreTest, nil)
-		// The measured pin outweighs both peers together. With equal fallback
+		// The unmeasured pin takes the median of the two measured peers, so the
+		// heavier peer fills slot 1 and the lighter joins the pin. With equal fallback
 		// weights, the second peer goes into slot 0 to break the load tie.
-		checkStoreNames(t, "with embedded weights, slot 0", weighted.slot(0).names(), pinnedStoreTest.name)
-		checkStoreNames(t, "with embedded weights, slot 1", weighted.slot(1).names(), migration, usage)
+		checkStoreNames(t, "with embedded weights, slot 0", weighted.slot(0).names(), pinnedStoreTest.name, migration)
+		checkStoreNames(t, "with embedded weights, slot 1", weighted.slot(1).names(), usage)
 		checkStoreNames(t, "without embedded weights, slot 0", unweighted.slot(0).names(), pinnedStoreTest.name, usage)
 		checkStoreNames(t, "without embedded weights, slot 1", unweighted.slot(1).names(), migration)
 	})
